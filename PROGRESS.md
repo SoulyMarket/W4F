@@ -1682,3 +1682,261 @@ fixed and re-verified end to end (manager's reports list now resolves
 real names, not UUIDs) after restarting the backend and clearing the
 dev server's own stale Vite cache (a repeat of the step 3.7 lesson,
 same fix).
+
+### Live bug report: "created a report on Android, didn't show up on web" — diagnosed, not a sync bug
+
+User-reported while actively using the Android emulator. Root cause had
+nothing to do with sync logic: during the step 3.6 admin-panel testing
+earlier in this same session, the moqaddem demo account's password had
+been reset live through the admin UI — which correctly revokes all of
+that user's refresh tokens (`backend/app/api/routes/users.py`'s
+`reset_password`, by design, section 6.12). The Android app's session
+died silently; `WM-WorkerWrapper` logs showed `SyncWorker` retrying and
+failing every ~1-2 minutes for over half an hour with no user-visible
+error (the report stayed shown locally as "قيد الإرسال" — pending —
+which is correct offline-first behavior, just not informative about
+*why* it was stuck). Confirmed via `adb logcat` plus a read-only audit-
+log query (`GET /audit?action=update&entity_type=user`, matching the
+affected `user_id`) before touching anything. With the user's explicit
+permission, reset moqaddem's password again through the admin UI to get
+a fresh working credential, then logged the Android app back in via
+`adb shell input`/`screencap`. `SyncWorker` immediately succeeded
+(`POST /sync/push` → 200 OK), and the originally-stuck report is now
+live on the backend (`synced_at` timestamp matches the WorkManager
+success log exactly) and renders correctly on the web reports list.
+
+**Real, separate finding surfaced while verifying this**: the seeded
+`admin@w4f.ma` account has `territories: []`. `GET /reports` and `GET
+/douars` are territory-scoped for every role including admin, so admin
+currently sees **zero** reports and **zero** douars.
+
+**Correction to this entry, written before re-reading section 1**: the
+line above called this "almost certainly not the intended behavior for
+an 'admin sees everything' role" — wrong. Section 1's own role table is
+explicit: admin's permissions are "Manage users, roles, territories;
+read audit logs; system settings. **No business decisions**." Dashboard,
+map, and reports are listed only under manager/expert, never admin.
+`territory_scope.py`'s own module docstring is equally explicit: "A user
+with no territory assignment sees nothing, not everything: least
+privilege is the default, not an opt-in." Admin having no territories
+is the seed data correctly reflecting a role that was never supposed to
+browse reports in the first place — not a scoping bug to patch around.
+No backend change made for this; see step 3.9 below for how it was
+actually resolved (giving admin an explicit, visible way to assign
+itself or anyone else a territory, through the UI, same as any other
+user — not a role-level bypass that would contradict section 1).
+
+### Step 3.9 — Finishing Phase 3 (map, territories admin, scoring weights editor) + Android appearance rework
+
+Directly requested: "finish phase 3 and rework the android app's
+appearance." Closes every item step 3.6 had listed as "not yet built."
+
+**Backend**: `UserOut` gained a `territory_ids: list[uuid.UUID] =
+Field(default_factory=list)` field — there was previously no way to read
+back which territories a user already has (`PUT /users/{id}/territories`
+was write-only; `GET /users`/`GET /users/{id}` never included it), which
+blocked building any UI that shows a user's *current* assignment before
+letting someone change it. `list_users`/`get_user` now populate it (one
+batched `UserTerritory` query for the list route, not N+1); every other
+`users.py` route keeps returning a plain `User` ORM object, which
+`model_config = {"from_attributes": True}` happily reads as `[]` via the
+field's default since a bare `User` row has no such attribute — verified
+this fallback actually works rather than assuming it (`test_user_
+territories_are_visible_on_get_user_and_list_users`, 201 backend tests
+now, was 200).
+
+**Web — three new screens**, reusing every step-3.7/3.8 convention
+(`Button`/`Card`/`TableContainer`/`formStyles`, framer-motion list
+stagger, responsive card/table split, the Arabic/French i18n pattern):
+
+- **`/map`** (`features/map/`) — manager-only (section 1: "dashboard and
+  map" is manager's own permission, matching the backend's existing
+  `require_roles(MANAGER)` on `GET /dashboard/map`). Built on
+  `maplibre-gl` (already an unused dependency from step 3.1's original
+  scaffold) — `Marker`/`Popup`/`NavigationControl` colored by the same
+  priority logic as the Android app's `MapScreen.kt` (red ≥70, amber
+  ≥40, blue below, green once a project is underway, gray with no
+  reports yet), same public demo style URL, same reasoning (no tile-
+  hosting contract of its own). **Real bug found and fixed**: markers
+  never rendered on first load — `read_console_messages` showed `Error:
+  Worker failed to load` from maplibre-gl's own tile-processing Worker.
+  Root cause: Vite's dev-server dependency pre-bundling moves the
+  library into `node_modules/.vite/deps/`, which breaks the Worker's
+  self-referencing URL (a known maplibre-gl/Vite interaction, not a
+  project-specific mistake). Fixed with `optimizeDeps: { exclude:
+  ['maplibre-gl'] }` in `vite.config.ts` plus the by-now-familiar
+  `rm -rf node_modules/.vite` + dev-server restart; confirmed live
+  afterward — all 10 of the manager's douars appeared as colored
+  markers, popup showed the right name/score/report-count on click.
+- **`/scoring`** (`features/scoring/`) — manager-only (section 1: "edit
+  scoring weights" is manager's permission; the backend's own `PUT
+  /scoring-config` is `require_roles(MANAGER)`, `GET` allows everyone).
+  Seven sliders (0–100, matching `ScoringConfigUpdate`'s own per-
+  criterion validation — no sum-to-100 constraint exists server-side),
+  Save triggers the existing recompute endpoint and reports how many
+  open reports were rescored. **Real bug found and fixed during its own
+  test**: the "saved" success banner was gated on `!isDirty` (local
+  weights matching server `data.weights`), which depends on `PUT`'s
+  `invalidateQueries` triggering a background refetch that resolves
+  *after* the mutation's own `onSuccess` already fires — so the banner
+  never appeared in the gap between the two. Simplified to show the
+  banner directly on `onSuccess` and clear it on the next edit instead
+  of chasing refetch timing. Verified live as manager: moved "people
+  affected" from 25→40, saved, got "تم الحفظ — أُعيد احتساب 20 بلاغ",
+  and the reports list's own scores changed accordingly (e.g. 58→59)
+  confirming the recompute really ran, not just the config row.
+  Also fixed in passing: `ReportDetailPage`'s own "لماذا هذه الأولوية؟"
+  breakdown table rendered `entry.criterion` raw (the backend's English
+  key, e.g. "water_quality_risk") instead of a translated label — same
+  underlying label set this page needed, so both now share `lib/
+  statusLabels.ts`'s new `scoringCriterionLabel()`.
+- **`/admin/territories`** (`features/admin/TerritoriesPage.tsx`) —
+  admin-only, explicitly deferred in step 3.6. Lists provinces with
+  their communes grouped underneath (the model is never more than two
+  levels deep, so no tree widget was needed), a create form (`POST
+  /territories`), and click-to-edit inline rename for both name_ar/
+  name_fr (`PATCH /territories/{id}`) rather than a separate edit form —
+  same "small contained interaction, no extra ceremony" reasoning as the
+  admin users page's own inline two-step confirm.
+- **Per-user territory assignment**, added to the existing admin users
+  page rather than as a fourth screen (`UserTerritoriesEditor.tsx`): a
+  "الترابات" action per row opens a checkbox list of every territory,
+  pre-checked from the user's own `territory_ids`, `PUT /users/{id}/
+  territories` on save. This is what actually closed the admin-
+  territory-scoping finding from the entry above — assigned
+  `admin@w4f.ma` to "الحوز" through this exact UI and confirmed via
+  `GET /auth/me` and a live `GET /reports` call that it now sees all 21
+  reports, with no backend scoping change needed.
+
+13 new Vitest tests across `ScoringWeightsPage.test.tsx`,
+`TerritoriesPage.test.tsx`, `MapPage.test.tsx` (mocks `maplibre-gl`
+entirely — jsdom has no WebGL context, so the real library would throw
+the moment a `Map` tried to create one; same split as Android's own
+`MapViewModel` unit tests vs. `MapScreen`'s on-device-only verification)
+and one added to `UsersPage.test.tsx` — 55 total (was 47), all passing.
+tsc/oxlint/build clean. Bundle grew to ~1.65 MB (gzip ~467 KB) with
+`maplibre-gl` added — the code-splitting item deferred since step 3.7 is
+now considerably more worth doing, still not blocking for this
+prototype.
+
+**Android appearance rework**: unrelated to the web work above but
+requested in the same message. `theme/Color.kt` and `theme/Theme.kt`
+were still Android Studio's unmodified "Empty Compose Activity"
+template — literally `Purple80`/`Purple40`/`PurpleGrey`/`Pink`, never
+touched since scaffolding — and `W4FTheme` additionally defaulted
+`dynamicColor = true`, so on any Android 12+ device the app's actual
+on-screen color came from Material You's wallpaper-derived palette, not
+from either the template colors or any color W4F chose. This is the
+Android equivalent of step 3.7's web finding, except here the problem
+really was the palette (Compose's Material3 components are already
+consistent by construction — there was no per-screen hand-rolled-
+button-style drift to fix the way web had). Replaced with the same
+sky/cyan tokens as the web dashboard's `index.css` `@theme` block
+(`#0284C7` primary / dark `#38BDF8`, etc.) mapped onto M3's color roles,
+`dynamicColor` defaulted to `false` (kept available as an explicit
+opt-in for a possible future "use device colors" setting, just no
+longer silently overriding the brand), and a `Shapes()` matching the
+web's rounded-xl/rounded-md/rounded-full corner vocabulary. A single
+theme-level change cascades to every Material3 `Button`/`Card`/
+`OutlinedTextField` across the app with no per-screen edits needed,
+since `MainActivity` already wraps everything in one `W4FTheme { Surface
+{ MainNavigation() } }`. The map legend's own semantic status colors
+(`MapScreen.kt`'s red/amber/green/gray-by-priority) were deliberately
+left untouched — those carry meaning independent of the app's theme,
+same reasoning as the web dashboard chart's own fixed palette array.
+**Not verified on-device**: the Android SDK not present in this
+session's environment (confirmed: `AppData/Local/Android/Sdk` doesn't
+exist here, unlike the environment used earlier in this project),
+so this couldn't be built, emulator-tested, or screenshotted this
+pass — correctness here rests on the Material3 `lightColorScheme`/
+`darkColorScheme`/`Shapes` API being stable, well-known, and unchanged
+(verified by reading this project's own existing calls to it, not
+from memory alone). Flagged here rather than silently claimed as
+verified; needs a real on-device check next time Android tooling is
+available.
+
+### Step 3.10 — "Make the website more premium" (ui-ux-pro-max design-system refresh) + matching Android typography
+
+Directly requested, using the ui-ux-pro-max skill as instructed: ran
+`--design-system "government water infrastructure dashboard premium
+trustworthy"` (dials: variance 5, motion 6, density 7). Its own color
+recommendation came back **identical** to the palette already in
+`index.css` (confirms step 3.1's original choice already matched a
+"premium government" brief) — so this pass is about everything the
+color-right palette wasn't carrying: typography hierarchy, elevation,
+iconography, and perceived-loading quality, per the skill's "Soft UI
+Evolution" style match and its Corporate Trust/Arabic-equivalent
+typography pairing.
+
+**Typography** — the skill's "Corporate Trust" pairing (Lexend/Source
+Sans 3, explicitly flagged "Best For: government") for French, matched
+to its Arabic equivalent (Noto Kufi Arabic/Noto Sans Arabic — a
+geometric display face over Arabic's own text face). New `--font-
+heading` token in `index.css` (swapped per-`dir` the same way `--font-
+sans` already was), applied to every page's `<h1>` (10 files, one sed
+pass over the identical shared class string) plus the app-name header/
+login title. `lib/statusLabels.ts` gained `scoringCriterionLabel()`,
+also applied to `ReportDetailPage`'s priority-breakdown table, which
+had been rendering the backend's raw English criterion key untranslated
+— a real, if small, pre-existing gap this pass's font/label work
+surfaced.
+
+**Elevation** — new `--shadow-soft`/`--shadow-soft-lg` tokens (tinted
+ambient shadow under a tighter neutral one; a dedicated, less-tinted
+glow variant for dark mode) replace flat `shadow-sm`/`shadow-md`
+everywhere via Tailwind v4's own `--shadow-*` → `shadow-*` utility
+generation (same mechanism as `--color-*` → `bg-*`/`text-*`, no new
+machinery needed). `Button`'s primary/destructive variants also gained
+a subtle top-to-bottom gradient fill instead of a flat color — same
+hue both stops, so contrast is unaffected.
+
+**Iconography** — `@phosphor-icons/react` added (the project had none
+before; every nav label, KPI card, and button was text-only). Every nav
+item now carries a matching icon (outline, fills solid on the active
+tab); the dashboard's 3 KPI cards gained a colored circular icon badge
+each; the app name gained a droplet mark (login page and header); the
+language switcher a globe; logout a sign-out icon.
+
+**Perceived loading performance** — every page's plain "جارٍ
+التحميل…" line replaced with a shaped skeleton matching that page's
+real layout (new `Skeleton`/`TableSkeleton`/`DetailPageSkeleton`
+components, plus bespoke ones for the dashboard, scoring, map and
+project board, whose shapes don't fit the generic ones) — reserves the
+right space (no layout shift once data arrives) and reads as
+considerably more finished than inert text, the single highest-leverage
+"premium" lever from the skill's own priority table (UX guidance:
+perceived performance). Every list's own empty state also moved from a
+bare `<p>` to a new shared `EmptyState` component (muted icon badge +
+message) — reports, users, audit, territories, map, and the dashboard's
+two douar lists; left as plain text only in small nested contexts
+(a kanban column, "no media yet" inside a detail section) where the
+bigger treatment would read as disproportionate.
+
+No backend changes this pass. 55 Vitest tests still pass unchanged (no
+new ones added — this was a pure presentation-layer pass over existing,
+already-tested pages); tsc/oxlint/build all clean. Bundle grew to
+~1.70 MB (gzip ~480 KB) with the icon library added — the code-
+splitting item flagged since step 3.7 keeps compounding, still not
+blocking for this prototype. Verified live in the browser as both
+admin and manager, in Arabic and French, at both the default desktop
+width and after resizing the window down.
+
+**Android**: given no centralized `Card`/`Button` wrapper exists there
+(every screen calls Material3's own components directly — unlike web's
+`components/Button.tsx`/`Card.tsx`), a parallel shadow/gradient pass
+would mean touching many files blind, with no SDK in this session to
+compile-check any of them (same constraint as step 3.9). Scoped instead
+to the one change with real parallel value and low mechanical risk:
+bundled Noto Kufi Arabic (`res/font/noto_kufi_arabic.ttf`, downloaded
+from the same `google/fonts` source the project's other bundled font
+came from — upstream only ships it as a single variable-weight file, no
+static Bold instance, so `theme/Type.kt`'s `titleLarge`/`titleMedium`
+use it at one weight and let Compose's standard faux-bold synthesis
+handle the Bold request, same fallback that already applies to any
+font lacking a dedicated bold cut) for `titleLarge`/`titleMedium` only
+— not `labelLarge`, which M3 also uses for button text, where a display
+face would read as misapplied rather than premium. **Not verified on-
+device**, same unresolved tooling gap as step 3.9's theme rework.
+
+Not yet built: Phase 4 (AI assistance — anomaly detection, recurring-
+problem detection, AI-drafted monthly summaries) — not started at all.
